@@ -776,20 +776,34 @@ static void set_param(void *instance, const char *key, const char *val) {
             inst->dly_feedback=dfb; inst->dly_tone=dtone;
             inst->dly_mode=dm; inst->all_mono=am; inst->fine=clampf(fin,-1,1);
             p += consumed;
-            /* Optional: drone_mode (new field, absent in older states) */
-            int drn=0;
-            if (sscanf(p," %d",&drn)==1) inst->drone_mode = drn ? 1 : 0;
+            /* Optional: drone_mode (new field, absent in older states).
+               MUST advance the cursor so the per-voice loop starts at voice 0. */
+            int drn=0, dconsumed=0;
+            if (sscanf(p," %d%n",&drn,&dconsumed)==1) {
+                inst->drone_mode = drn ? 1 : 0;
+                p += dconsumed;
+            }
         }
+        /* Per-voice: 14 fields each (…mod_dest + attack). The state blob is a flat
+           whitespace token stream with no per-record delimiter, so the field count
+           MUST match the serializer exactly — a mismatch would make sscanf read into
+           the next voice's tokens and shift every subsequent voice. (Pre-fix released
+           states never restored voices at all, so there are no valid legacy voice
+           blobs to preserve.) */
         for (int i=0; i<N_VOICES; i++) {
-            float sp,mo,dc,tb,fq,ns,co,vo; int svf_m,lfo_s,mod_d; float svf_r,pn;
+            float sp,mo,dc,tb,fq,ns,co,vo; int svf_m,lfo_s,mod_d,oct; float svf_r,pn,atk;
             consumed=0;
-            if (sscanf(p," %f %f %f %f %f %f %f %f %d %f %f %d %d%n",
-                       &sp,&mo,&dc,&tb,&fq,&ns,&co,&vo,&svf_m,&svf_r,&pn,&lfo_s,&mod_d,&consumed)==13) {
+            if (sscanf(p," %f %f %f %f %f %f %f %f %d %f %f %d %d %f %d%n",
+                       &sp,&mo,&dc,&tb,&fq,&ns,&co,&vo,&svf_m,&svf_r,&pn,&lfo_s,&mod_d,&atk,&oct,&consumed)==15) {
                 voice_t *vi=&inst->voices[i];
                 vi->speed=sp; vi->mod=mo; vi->decay=dc; vi->timbre=tb;
                 vi->frequency=fq; vi->noisiness=ns; vi->cutoff=co; vi->volume=vo;
                 vi->svf_mode=svf_m; vi->svf_q=svf_r; vi->pan=pn; vi->lfo_shape=lfo_s; vi->mod_dest=mod_d;
+                vi->attack=clampf(atk,0.001f,1.0f);
+                vi->octave=(int)clampf(oct,-3,2);
                 p += consumed;
+            } else {
+                break;  /* short/garbage blob — stop; remaining voices keep defaults */
             }
         }
     }
@@ -986,12 +1000,17 @@ static int get_param(void *instance, const char *key, char *buf, int buf_len) {
             inst->root_note,inst->scale,inst->transpose,
             inst->saturation,inst->filter,inst->dly_mix,inst->dly_rate,
             inst->dly_feedback,inst->dly_tone,inst->dly_mode,inst->all_mono,inst->fine,inst->drone_mode);
-        for (int i=0;i<N_VOICES&&pos<buf_len-1;i++) {
+        /* snprintf returns the length it WOULD have written; if >= buf_len the
+           header was truncated → refuse rather than hand back a corrupt blob. */
+        if (pos<0 || pos>=buf_len) return -1;
+        for (int i=0;i<N_VOICES;i++) {
             voice_t *vi=&inst->voices[i];
-            pos+=snprintf(buf+pos,buf_len-pos," %f %f %f %f %f %f %f %f %d %f %f %d %d",
+            int n=snprintf(buf+pos,buf_len-pos," %f %f %f %f %f %f %f %f %d %f %f %d %d %f %d",
                 vi->speed,vi->mod,vi->decay,vi->timbre,
                 vi->frequency,vi->noisiness,vi->cutoff,vi->volume,
-                vi->svf_mode,vi->svf_q,vi->pan,vi->lfo_shape,vi->mod_dest);
+                vi->svf_mode,vi->svf_q,vi->pan,vi->lfo_shape,vi->mod_dest,vi->attack,vi->octave);
+            if (n<0 || n>=buf_len-pos) return -1;  /* would overflow → refuse */
+            pos+=n;
         }
         return pos;
     }
